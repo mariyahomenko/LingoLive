@@ -1,0 +1,6 @@
+PyQt5>=5.15
+vosk>=0.3.45
+sounddevice>=0.4.6
+requests>=2.31
+eng-to-ipa>=0.0.2
+epitran>=1.9
