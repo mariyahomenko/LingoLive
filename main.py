@@ -1,28 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-LingoLive Qt — десктоп-приложение для урока английского.
-Живое распознавание речи (Vosk, офлайн) + перевод EN↔RU,
-стенограмма диалогом, запись урока с плеером, подсветка
-типовых ошибок ученика и приблизительная оценка уровня.
-
-Архитектура намеренно простая — один файл, семь разделов:
-  1. Константы и тема оформления
-  2. Поиск типовых ошибок английского
-  3. Оценка уровня ученика
-  4. Перевод (Google gtx -> MyMemory)
-  5. Фоновые задачи: модели Vosk, микрофон, перевод
-  6. Виджеты: осциллограф, волна плеера, пузырь реплики
-  7. Главное окно и точка входа
-
-Зависимости (один раз, в активированном .venv):
-  pip install PyQt5 vosk sounddevice requests eng-to-ipa
-Запуск:  python3 main.py
-Демо без микрофона:  LINGOLIVE_DEMO=1 python3 main.py
-В терминале видна диагностика [lingolive] — по ней сразу понятно,
-открылся ли микрофон, идёт ли звук и что распозналось.
-"""
-
 import array
 import html
 import json
@@ -56,7 +31,7 @@ except Exception:
     QMediaPlayer = QMediaContent = None
     PLAYER_OK = False
 
-# Тяжёлые зависимости — опциональны: без них окно всё равно откроется
+# Тяжелые зависимости — опциональны: без них окно все равно откроется
 # с понятной подсказкой. Импортируем раздельно: vosk (распознавание)
 # может работать, даже если sounddevice (микрофон) не установился.
 try:
@@ -76,7 +51,6 @@ AUDIO_OK = vosk is not None and sd is not None
 # ============================================================
 # 1. Константы и тема
 # ============================================================
-# Всё храним рядом с программой — ничего не прячем в домашнюю папку.
 BASE_DIR = Path(__file__).resolve().parent
 REC_DIR = BASE_DIR / "recordings"            # записи уроков
 TRANSCRIPT_FILE = BASE_DIR / "transcript.json"
@@ -283,6 +257,7 @@ def compute_assessment(utterances):
     sentences = [s.strip() for s in re.split(r"[.!?…]+", text) if s.strip()]
     avg_len = n / len(sentences) if sentences else float(n)
     errors = sum(len(u["errors"]) for u in lines)
+    pron = sum(len(u.get("pron") or []) for u in lines)
     err100 = errors / n * 100 if n else 0.0
     low = " " + text.lower() + " "
     used_conn = sum(1 for c in CONNECTORS if c in low)
@@ -317,6 +292,9 @@ def compute_assessment(utterances):
     if m_conn < 40:
         tips.append("Мало связующих слов. Используйте <b>however, although, "
                     "first / then / after that</b> — речь станет связнее.")
+    if pron >= 3:
+        tips.append(f"Отмечено слов с неуверенным произношением: <b>{pron}</b>. "
+                    "Проговорите их вслух по транскрипции в стенограмме.")
     if not tips:
         tips.append("Отличная работа! Держите темп: развёрнутые ответы и новая "
                     "лексика закрепят результат.")
@@ -326,7 +304,7 @@ def compute_assessment(utterances):
     return {"grade": grade, "note": note, "score": score,
             "bars": [("Грамматика", round(m_gram)), ("Длина фраз", round(m_len)),
                      ("Словарь", round(m_div)), ("Связность", round(m_conn))],
-            "tips": tips, "words": n, "errors": errors}
+            "tips": tips, "words": n, "errors": errors, "pron": pron}
 
 # ============================================================
 # 4. Перевод: Google gtx, запасной — MyMemory
@@ -409,6 +387,13 @@ def _ipa_word(lang, word):
     return ""
 
 
+# Порог уверенности Vosk: ниже него звучание слова заметно отличается от
+# эталонной (словарной) формы — кандидат в ошибки произношения.
+PRON_CONF = 0.45
+
+
+
+
 def phonetics(lang, text, words=None):
     """Пословная IPA-транскрипция фразы: /oʊˈkeɪ wi ˈstartɪŋ/.
 
@@ -427,24 +412,43 @@ def phonetics(lang, text, words=None):
         ipa_w = _ipa_word(lang, word)
         if not ipa_w:
             continue
-        if conf < 0.45:
+        if conf < PRON_CONF:
             ipa_w += "?"
         parts.append(ipa_w)
     return "/" + " ".join(parts) + "/" if parts else ""
+
+def pron_warnings(lang, speaker, words):
+    """Слова, произнесённые с ошибкой (для английской речи ученика).
+
+    Офлайн-модель уровня Vosk не умеет записывать, КАК именно прозвучало
+    слово, — она выдаёт ближайшее словарное слово и степень уверенности.
+    Низкая уверенность на узнанном слове означает, что его звучание
+    отклонялось от нормы: это и есть фиксируемая ошибка произношения.
+    Возвращает список таких слов (могут повторяться).
+    """
+    if speaker != "student" or lang != "en" or not words:
+        return []
+    return [w for w, conf in words
+            if conf < PRON_CONF and re.fullmatch(r"[A-Za-z']+", w)]
 
 # ============================================================
 # 5. Фоновые задачи
 # ============================================================
 class ModelLoader(QThread):
-    """Скачивает и распаковывает модели Vosk при первом запуске."""
+    """Скачивает и распаковывает модели Vosk при первом запуске.
+    only — подмножество MODELS для точечной загрузки."""
     progress = pyqtSignal(int, str)
     done = pyqtSignal(dict)      # {"ru": Model, "en": Model}
     failed = pyqtSignal(str)
 
+    def __init__(self, only=None):
+        super().__init__()
+        self.only = only
+
     def run(self):
         try:
             models = {}
-            for lang, (name, urls) in MODELS.items():
+            for lang, (name, urls) in (self.only or MODELS).items():
                 model = self._load_named(name, urls)
                 if model is None:
                     raise RuntimeError(f"модель {name} есть, но не читается")
@@ -607,7 +611,7 @@ class SpeechWorker(QObject):
     """
     partial = pyqtSignal(str)
     final = pyqtSignal(str, str, object, object)
-    # (lang, text, аудио фразы, пословный разбор [(слово, conf)])
+    # (lang, text, аудио, слова [(слово, уверенность)])
     level = pyqtSignal(float)
     error = pyqtSignal(str)
     finished = pyqtSignal(str)             # путь к записанному WAV
@@ -763,7 +767,8 @@ class SpeechWorker(QObject):
         words = _vosk_words(raw)
         if text:
             print(f"[lingolive] фраза при остановке: {text}", flush=True)
-            self.final.emit(self.active_lang, text, bytes(self.cur_audio), words)
+            self.final.emit(self.active_lang, text,
+                            bytes(self.cur_audio), words)
         self.cur_audio.clear()
 
         try:
@@ -806,6 +811,7 @@ class TranslateJob(QRunnable):
 
 class RecheckSignals(QObject):
     corrected = pyqtSignal(int, str, str, object)   # (uid, lang, text, слова)
+    checked = pyqtSignal(str)   # какой язык победил — для авто-слежения
 
 class RecheckJob(QRunnable):
     """Второе мнение: обе модели офлайн слушают уже распознанную фразу.
@@ -839,13 +845,18 @@ class RecheckJob(QRunnable):
                              if w.get("word")]
                     if best is None or conf > best[2]:
                         best = (lang, text, conf, words)
-            # исправляем, только если победил ДРУГОЙ язык
-            if best and best[0] != self.first_lang and best[1]:
+            if best and best[1]:
                 try:
-                    self.signals.corrected.emit(self.uid, best[0], best[1],
-                                                best[3])
+                    self.signals.checked.emit(best[0])
                 except RuntimeError:
                     pass
+                # исправляем реплику, только если победил ДРУГОЙ язык
+                if best[0] != self.first_lang:
+                    try:
+                        self.signals.corrected.emit(self.uid, best[0],
+                                                    best[1], best[3])
+                    except RuntimeError:
+                        pass
         except Exception:
             pass
 
@@ -1008,6 +1019,9 @@ class Bubble(QFrame):
                 "Знак '?' — слово распознано неуверенно (могло быть иным).")
             lay.addWidget(self.ipa_lbl)
 
+        # метка ошибок произношения (заполняется ниже через set_pron)
+        self.pron_lbl = None
+
         self.trans_lbl = QLabel("перевожу…")
         self.trans_lbl.setWordWrap(True)
         self.trans_lbl.setFont(mono_px(11))
@@ -1021,6 +1035,7 @@ class Bubble(QFrame):
                      + (f" → {e['fix']}" if e["fix"] != e["bad"] else "")
                      for e in utt["errors"]]
             self.setToolTip("Ошибки ученика:\n" + "\n".join(lines))
+        self.set_pron(utt.get("pron"))
         self._fit()
 
     TEXT_WIDTH = 300  # фиксированная ширина текста — для точного расчёта высоты
@@ -1030,6 +1045,8 @@ class Bubble(QFrame):
         labels = [self.orig_lbl, self.trans_lbl]
         if self.ipa_lbl is not None:
             labels.append(self.ipa_lbl)
+        if self.pron_lbl is not None:
+            labels.append(self.pron_lbl)
         for lbl in labels:
             lbl.setFixedWidth(self.TEXT_WIDTH)
             doc = QTextDocument()
@@ -1039,6 +1056,33 @@ class Bubble(QFrame):
             lbl.setMinimumHeight(int(doc.size().height()) + 12)
         # уведомить внешние layout'ы, что подсказка размера изменилась
         self.updateGeometry()
+
+    def set_pron(self, pron):
+        """Пометка ошибок произношения: список слов или пусто/None."""
+        self.utt["pron"] = list(pron or [])
+        if self.utt["pron"]:
+            txt = ("⚠ произношение: "
+                   + ", ".join(f"«{w}»" for w in self.utt["pron"]))
+            if self.pron_lbl is None:
+                self.pron_lbl = QLabel(txt)
+                self.pron_lbl.setWordWrap(True)
+                self.pron_lbl.setFont(text_px(11))
+                self.pron_lbl.setStyleSheet("color: #fbbf24;")
+                self.pron_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                self.pron_lbl.setToolTip(
+                    "Эти слова прозвучали неотчётливо: их звучание заметно\n"
+                    "отличается от эталонной формы — вероятная ошибка\n"
+                    "произношения. Сверьтесь с транскрипцией выше.")
+                lay = self.layout()
+                after = (self.ipa_lbl if self.ipa_lbl is not None
+                         else self.orig_lbl)
+                lay.insertWidget(lay.indexOf(after) + 1, self.pron_lbl)
+            else:
+                self.pron_lbl.setText(txt)
+        elif self.pron_lbl is not None:
+            self.pron_lbl.deleteLater()
+            self.pron_lbl = None
+        self._fit()
 
     def _link(self, link):
         if link == "retry":
@@ -1058,7 +1102,7 @@ class Bubble(QFrame):
         self.trans_lbl.setStyleSheet(f"color: {accent};")
         self._fit()
 
-    def set_orig(self, text, errors, ipa_text):
+    def set_orig(self, text, errors, ipa_text, pron=None):
         """«Второе мнение» исправило реплику — перерисовать оригинал."""
         self.utt["orig"] = text
         self.utt["errors"] = errors
@@ -1088,6 +1132,7 @@ class Bubble(QFrame):
             self.setToolTip("Ошибки ученика:\n" + "\n".join(lines))
         else:
             self.setToolTip("")
+        self.set_pron(pron)
         self._fit()
 
     def set_failed(self):
@@ -1219,6 +1264,7 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.session_on = False
         self.lang_mode = "auto"   # auto | en | ru
+        self.det_lang = "ru"      # язык, определённый по речи (auto)
         self.rec_lang = "ru"
         self.spk_mode = "auto"    # auto | tutor | student
         self.speaker = "tutor"
@@ -1723,10 +1769,22 @@ class MainWindow(QMainWindow):
 
     def _current_rec_lang(self):
         if self.lang_mode == "auto":
-            # авто: язык следует за спикером — репетитор говорит
-            # по-русски, ученик отвечает по-английски
-            return "ru" if self.speaker == "tutor" else "en"
+            # авто: язык определяется по речи — «второе мнение» сравнивает
+            # обе модели для каждой фразы, распознаватель следует за
+            # победившим языком независимо от того, кто говорит
+            return self.det_lang
         return self.lang_mode
+
+    @pyqtSlot(str)
+    def _on_checked_lang(self, lang):
+        """Второе мнение определило язык фразы — распознаватель
+        переключается на него и дальше слушает уже правильно."""
+        if lang not in ("ru", "en") or self.lang_mode != "auto":
+            return
+        self.det_lang = lang
+        self._set_worker_lang(lang)
+        self._update_listen_chip()
+        self._update_now_speaker()
 
     def _on_partial(self, text):
         self.now_interim.setText(text)
@@ -1743,6 +1801,7 @@ class MainWindow(QMainWindow):
         utt = {"id": self.uid, "speaker": self.speaker, "lang": lang,
                "orig": text, "trans": None, "errors": errors,
                "ipa": phonetics(lang, text, words), "words": words or [],
+               "pron": pron_warnings(lang, self.speaker, words),
                "ts": int(self.elapsed)}
         self.utterances.append(utt)
         self.audio_by_id[self.uid] = bytes(audio or b"")
@@ -1763,10 +1822,12 @@ class MainWindow(QMainWindow):
         if self.lang_mode == "auto" and audio:
             job = RecheckJob(self.uid, bytes(audio), self.models, lang)
             job.signals.corrected.connect(self._on_corrected)
+            job.signals.checked.connect(self._on_checked_lang)
             QThreadPool.globalInstance().start(job)
 
-        # авто: следующая фраза — другой спикер; язык распознавателя
-        # следует за спикером (репетитор — RU, ученик — EN)
+        # авто: следующая фраза — другой спикер (только для раскладки
+        # стенограммы); язык распознавателя следует за речью — его
+        # подтвердит или поменяет «второе мнение»
         if self.spk_mode == "auto":
             self.speaker = "student" if self.speaker == "tutor" else "tutor"
         if self.lang_mode == "auto":
@@ -1790,10 +1851,11 @@ class MainWindow(QMainWindow):
         utt["ipa"] = phonetics(lang, text, words)
         _, errors = analyze_errors(text) if (lang == "en" and utt["speaker"] == "student") else ("", [])
         utt["errors"] = errors
+        utt["pron"] = pron_warnings(lang, utt["speaker"], words)
         utt["orig"] = text
         bubble = self.bubbles.get(uid)
         if bubble is not None:
-            bubble.set_orig(text, errors, utt["ipa"])
+            bubble.set_orig(text, errors, utt["ipa"], utt["pron"])
         # перевод заново — уже в правильном направлении
         utt["trans"] = None
         if bubble is not None:
@@ -1869,17 +1931,13 @@ class MainWindow(QMainWindow):
         sb = self.scroll.verticalScrollBar()
         sb.setValue(sb.maximum())
 
-    def _flip_speaker(self, uid):
-        utt = next((u for u in self.utterances if u["id"] == uid), None)
-        if not utt:
-            return
-        utt["speaker"] = "student" if utt["speaker"] == "tutor" else "tutor"
-        bubble = self.bubbles[uid]
+    def _move_bubble(self, utt):
+        """Переставить пузырь на сторону его спикера и перекрасить."""
+        bubble = self.bubbles[utt["id"]]
         bubble.restyle()
         if utt["trans"]:
             bubble.set_translation(utt["trans"])
-        row = self.rows[uid]
-        # переставляем пузырь на другую сторону
+        row = self.rows[utt["id"]]
         row.removeWidget(bubble)
         while row.count():
             item = row.takeAt(0)
@@ -1891,6 +1949,13 @@ class MainWindow(QMainWindow):
         else:
             row.addWidget(bubble)
             row.addStretch(1)
+
+    def _flip_speaker(self, uid):
+        utt = next((u for u in self.utterances if u["id"] == uid), None)
+        if not utt:
+            return
+        utt["speaker"] = "student" if utt["speaker"] == "tutor" else "tutor"
+        self._move_bubble(utt)
         self._update_stats()
         self._save_local()
 
@@ -1925,8 +1990,8 @@ class MainWindow(QMainWindow):
     def _update_listen_chip(self):
         if self.lang_mode == "auto":
             lang = self._current_rec_lang().upper()
-            who = "репетитор" if self.speaker == "tutor" else "ученик"
-            self.listen_chip.setText(f"Слушаю: авто · {who} · {lang}")
+            self.listen_chip.setText(
+                f"Слушаю: авто · {lang} (язык определяю сама)")
         else:
             pair = "RU → EN" if self.lang_mode == "ru" else "EN → RU"
             self.listen_chip.setText(f"Слушаю: {pair}")
@@ -1943,12 +2008,10 @@ class MainWindow(QMainWindow):
 
     def _on_spk_mode(self, idx):
         self.spk_mode = ["auto", "tutor", "student"][idx]
-        if self.spk_mode != "auto":
+        if self.spk_mode in ("tutor", "student"):
             self.speaker = self.spk_mode
         for i, b in enumerate(self.spk_seg[1]):
             b.setChecked(i == idx)
-        if self.worker is not None and self.session_on and self.lang_mode == "auto":
-            self._set_worker_lang(self._current_rec_lang())
         self._update_now_speaker()
         self._update_listen_chip()
 
@@ -2029,10 +2092,12 @@ class MainWindow(QMainWindow):
             if self._student_words() >= 10 else None)
         errors = sum(len(u["errors"]) for u in self.utterances
                      if u["speaker"] == "student" and u["lang"] == "en")
+        pron_n = sum(len(u.get("pron") or []) for u in self.utterances)
         lines = ["LINGOLIVE — СТЕНОГРАММА УРОКА АНГЛИЙСКОГО",
                  f"Дата: {datetime.now().strftime('%d.%m.%Y, %H:%M:%S')}",
                  f"Длительность: {mmss(self.elapsed)} · Реплик: "
-                 f"{len(self.utterances)} · Ошибок ученика: {errors}"]
+                 f"{len(self.utterances)} · Ошибок ученика: {errors} · "
+                 f"Слов с неуверенным произношением: {pron_n}"]
         if a:
             lines.append(f"Оценка английского ученика (приблизительно): "
                          f"{a['grade']} — {a['note']}")
@@ -2043,6 +2108,10 @@ class MainWindow(QMainWindow):
             lines.append(u["orig"])
             if u.get("ipa"):
                 lines.append(f"   {u['ipa']}")
+            if u.get("pron"):
+                words_list = ", ".join(f"«{w}»" for w in u["pron"])
+                lines.append(f"   [произношение] звучало неотчётливо, "
+                             f"проверить: {words_list}")
             for e in u["errors"]:
                 fix = f" → {e['fix']}" if e["fix"] != e["bad"] else ""
                 lines.append(f"   [!] «{e['bad']}» — {e['tip']}{fix}")
